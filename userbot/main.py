@@ -91,7 +91,7 @@ async def recent_context(event, my_id: int):
         lines.append(f"{name}: {body[:350]}")
         if msg.id != event.id and msg.sender_id != my_id and (
             "?" in body or re.search(
-                r"\\b(kya|kaise|kyun|kyu|kab|kaun|kahan|kitna|kitni|batao|pasand|chahiye|who|what|why|how)\\b",
+                r"\b(kya|kaise|kyun|kyu|kab|kaun|kahan|kitna|kitni|batao|pasand|chahiye|who|what|why|how)\b",
                 body.lower(),
             )
         ):
