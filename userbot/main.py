@@ -45,7 +45,10 @@ http = httpx.AsyncClient(timeout=httpx.Timeout(25.0))
 
 
 def short_reply(value: str) -> str:
-    value = re.sub(r"[U0001F300-U0001FAFFU0001F1E6-U0001F1FF]", "", value or "")
+    value = "".join(
+        ch for ch in (value or "")
+        if not (0x1F300 <= ord(ch) <= 0x1FAFF or 0x1F1E6 <= ord(ch) <= 0x1F1FF)
+    )
     value = re.sub(r"\s+", " ", value).strip().strip('"“”')
     words = value.split()
     if len(words) > 10:
@@ -184,8 +187,12 @@ async def main():
     await client.run_until_disconnected()
 
 
-if __name__ == "__main__":
+async def runner():
     try:
-        asyncio.run(main())
+        await main()
     finally:
-        asyncio.run(http.aclose())
+        await http.aclose()
+
+
+if __name__ == "__main__":
+    asyncio.run(runner())
