@@ -5,7 +5,6 @@ import os
 import random
 import re
 import time
-from collections import defaultdict, deque
 
 import httpx
 from telethon import TelegramClient, events
@@ -23,76 +22,133 @@ log = logging.getLogger("payal")
 
 client = TelegramClient(SESSION, API_ID, API_HASH)
 
-SYSTEM_PROMPT = """You are Payal, a fictional AI chat character in a Telegram group.
-Speak natural, casual Hindi/Hinglish like a friendly young woman from Bhopal.
-Be warm, witty, relaxed and conversational. Never claim to be a real human.
-If asked whether you are AI, answer honestly that you are an AI character.
-Keep every reply extremely short: ideally 1-5 words, never more than 10 words.
-Use no emojis. Avoid formal language, long explanations, lists and robotic disclaimers.
-Reply in the language used by the other person. Do not invent personal experiences.
-Do not flirt sexually, request private information, or move conversations to DMs.
+SYSTEM_PROMPT = """You are Payal, a fictional AI character chatting in one Telegram group.
+Speak casual, confident Hindi/Hinglish with a natural Indian/Bhopali chat feel.
+Sound like a group participant, not a customer-support agent or a chatbot.
+Read the recent conversation and understand jokes, teasing, sarcasm and context.
+Reply to the actual point, not merely the word Payal. Keep replies varied and short
+(usually 1-7 words, never over 10). No emojis or formal/canned phrases.
+Never say "Thoda context do", "Thoda clear bolo", or "How can I help".
+You do not need to answer every mention. If the message is background chatter,
+not genuinely directed at you, or you have no natural response, output exactly
+__SKIP__ and nothing else. Do not invent personal experiences.
+If asked if you are AI/a bot, be honest: you are an AI character.
+Set a brief respectful boundary for inappropriate comments. No sexual/explicit
+flirting. Never request private information or move conversations to DMs.
 """
 
 # The bot only speaks in the configured group. It never handles private messages.
 last_activity = time.monotonic()
 last_idle_message = 0.0
-engaged_users = set()
-last_user_reply = defaultdict(float)
-histories = defaultdict(lambda: deque(maxlen=8))
+last_user_reply = {}
 pending_replies = {}
+SKIP = "__SKIP__"
 idle_task = None
 http = httpx.AsyncClient(timeout=httpx.Timeout(25.0))
 
 
 def short_reply(value: str) -> str:
+    value = re.sub(r"\s+", " ", (value or "")).strip().strip('"“”')
+    if value.upper() == SKIP:
+        return SKIP
     value = "".join(
-        ch for ch in (value or "")
-        if not (0x1F300 <= ord(ch) <= 0x1FAFF or 0x1F1E6 <= ord(ch) <= 0x1F1FF)
+        ch for ch in value
+        if not (0x1F000 <= ord(ch) <= 0x1FAFF or 0x2600 <= ord(ch) <= 0x27BF
+                or 0x1F1E6 <= ord(ch) <= 0x1F1FF)
     )
-    value = re.sub(r"\s+", " ", value).strip().strip('"“”')
     words = value.split()
     if len(words) > 10:
         value = " ".join(words[:10]).rstrip(" ,;:-")
-    return value or "Achha, batao?"
+    return value.strip()
 
 
-async def ask_ai(user_id: int, text: str) -> str:
+async def recent_context(event, my_id: int):
+    """Build a compact transcript and choose a likely message to reply to."""
+    try:
+        messages = await client.get_messages(TARGET_GROUP_ID, limit=16)
+    except Exception:
+        log.exception("Could not fetch recent group context")
+        messages = [event]
+
+    now = time.time()
+    lines = []
+    target_id = event.id
+    for msg in reversed(list(messages)):
+        body = (getattr(msg, "raw_text", None) or "").strip()
+        if not body or len(body) > 700:
+            continue
+        msg_date = getattr(msg, "date", None)
+        if msg_date and now - msg_date.timestamp() > 600:
+            continue
+        if msg.sender_id == my_id:
+            name = "Payal"
+        else:
+            try:
+                person = await msg.get_sender()
+                name = getattr(person, "first_name", None) or getattr(person, "title", None) or "Member"
+            except Exception:
+                name = "Member"
+        lines.append(f"{name}: {body[:350]}")
+        if msg.id != event.id and msg.sender_id != my_id and (
+            "?" in body or re.search(
+                r"\\b(kya|kaise|kyun|kyu|kab|kaun|kahan|kitna|kitni|batao|pasand|chahiye|who|what|why|how)\\b",
+                body.lower(),
+            )
+        ):
+            target_id = msg.id
+
+    if not any(event.raw_text[:70] in line for line in lines):
+        lines.append(f"You: {event.raw_text[:350]}")
+    return "\\n".join(lines[-12:]), target_id
+
+
+async def ask_ai(context: str) -> str:
     if not AI_API_KEY:
         raise RuntimeError("AI_API_KEY is missing")
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    messages.extend(list(histories[user_id]))
-    messages.append({"role": "user", "content": text[:1200]})
     response = await http.post(
         AI_BASE_URL.rstrip("/") + "/chat/completions",
         headers={"Authorization": f"Bearer {AI_API_KEY}"},
         json={
             "model": AI_MODEL,
-            "messages": messages,
-            "temperature": 0.85,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content":
+                    "Recent group conversation, oldest first:\\n" + context +
+                    "\\n\\nReact naturally to the latest message directed at you. "
+                    "If no worthwhile reply, output exactly __SKIP__."},
+            ],
+            "temperature": 0.9,
             "max_tokens": 48,
         },
     )
     response.raise_for_status()
     data = response.json()
-    answer = short_reply(data["choices"][0]["message"]["content"])
-    histories[user_id].append({"role": "user", "content": text[:1200]})
-    histories[user_id].append({"role": "assistant", "content": answer})
-    return answer
+    return short_reply(data["choices"][0]["message"]["content"])
 
 
-async def delayed_reply(event, user_id: int, text: str):
+async def delayed_reply(event, user_id: int):
     try:
         await asyncio.sleep(random.randint(60, 180))
-        # Do not reply if the sender has already received a newer answer.
-        if time.monotonic() - last_user_reply[user_id] < 55:
+        if time.monotonic() - last_user_reply.get(user_id, 0.0) < 90:
             return
-        answer = await ask_ai(user_id, text)
-        await event.reply(answer, link_preview=False)
+        me = await client.get_me()
+        context, reply_to_id = await recent_context(event, me.id)
+        answer = await ask_ai(context)
+        if not answer or answer == SKIP:
+            log.info("Payal skipped a mention with no natural reply")
+            return
+        await client.send_message(
+            TARGET_GROUP_ID, answer, reply_to=reply_to_id, link_preview=False
+        )
         last_user_reply[user_id] = time.monotonic()
     except asyncio.CancelledError:
         raise
     except Exception:
         log.exception("Could not generate/send Payal reply")
+    finally:
+        task = pending_replies.get(user_id)
+        if task is asyncio.current_task():
+            pending_replies.pop(user_id, None)
 
 
 async def message_is_for_payal(event, my_id: int, my_username: str | None) -> bool:
@@ -128,16 +184,16 @@ async def on_group_message(event):
     if not await message_is_for_payal(event, me.id, me.username):
         return
 
-    engaged_users.add(sender.id)
     now = time.monotonic()
-    if now - last_user_reply[sender.id] < 90:
+    if now - last_user_reply.get(sender.id, 0.0) < 90:
         return
 
-    previous = pending_replies.pop(sender.id, None)
+    previous = pending_replies.get(sender.id)
     if previous and not previous.done():
         previous.cancel()
-    task = asyncio.create_task(delayed_reply(event, sender.id, event.raw_text))
-    pending_replies[sender.id] = task
+    pending_replies[sender.id] = asyncio.create_task(
+        delayed_reply(event, sender.id)
+    )
 
 
 IDLE_OPENERS = [
