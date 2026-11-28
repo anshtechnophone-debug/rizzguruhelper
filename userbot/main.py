@@ -92,10 +92,14 @@ async def delayed_reply(event, user_id: int, text: str):
         log.exception("Could not generate/send Payal reply")
 
 
-def message_is_for_payal(event, my_id: int, my_username: str | None) -> bool:
+async def message_is_for_payal(event, my_id: int, my_username: str | None) -> bool:
     if event.is_reply:
-        # A reply to one of Payal's messages is an explicit interaction.
-        return True
+        try:
+            replied = await event.get_reply_message()
+            if replied and replied.sender_id == my_id:
+                return True
+        except Exception:
+            log.exception("Could not inspect replied-to message")
     raw = (event.raw_text or "").lower()
     if "payal" in raw:
         return True
@@ -118,7 +122,7 @@ async def on_group_message(event):
         return
 
     # Engage only people who directly mention Payal or reply to her message.
-    if not message_is_for_payal(event, me.id, me.username):
+    if not await message_is_for_payal(event, me.id, me.username):
         return
 
     engaged_users.add(sender.id)
