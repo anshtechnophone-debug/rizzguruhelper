@@ -1,0 +1,11 @@
+.env
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite3
+.venv/
+venv/
